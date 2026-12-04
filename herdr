@@ -1,0 +1,9 @@
+#!/bin/sh
+# herdr-tidy wrapper. Install this file as `herdr` earlier in PATH than the
+# real binary. Bare `herdr` on a cold start trims stale spaces and tabs first;
+# everything else is passed through to the real binary unchanged.
+TIDY=$(command -v herdr-tidy 2>/dev/null || printf '%s' "$(dirname "$0")/herdr-tidy")
+if [ "$#" -eq 0 ] && [ -t 0 ] && "$TIDY" --server-down; then
+  exec "$TIDY" open
+fi
+exec "$("$TIDY" real)" "$@"

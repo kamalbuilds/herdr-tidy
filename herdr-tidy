@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Open herdr with only the spaces/tabs you touched in the last N days.
+
+Herdr restores every saved space on server start and resumes the agent in every
+pane that has a session. This trims the saved session before herdr boots, so
+stale spaces and stale tabs never come back.
+
+Activity for a tab/space = newest of:
+  - file mtime under any pane cwd (depth-limited)
+  - last git commit time in any pane cwd
+
+usage: herdr-tidy [list|open|trim|prune|days|pin|unpin] [--days N] [--dry-run] [--yes]
+"""
+import json, os, subprocess, sys, time
+
+def find_herdr():
+    """Locate the real herdr binary, skipping the optional herdr-tidy wrapper."""
+    if os.environ.get("HERDR_BIN"):
+        return os.environ["HERDR_BIN"]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, "herdr")
+        if not (os.path.isfile(p) and os.access(p, os.X_OK)):
+            continue
+        try:
+            head = open(p, "rb").read(300).decode("utf8", "ignore")
+            if "herdr-tidy" in head or "herdr wrapper" in head:
+                continue
+        except OSError:
+            continue
+        return p
+    return "herdr"
+
+
+HERDR = find_herdr()
+CONFIG_DIR = os.path.expanduser("~/.config/herdr")
+SESSION = os.path.join(CONFIG_DIR, "session.json")
+STATE = os.path.join(CONFIG_DIR, "tidy.json")
+SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", "target", "venv", ".venv",
+             "__pycache__", ".turbo", "out", "coverage", "vendor", ".cache", ".pnpm-store"}
+DEFAULT_DAYS = 2
+
+
+def state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(s):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(s, f, indent=1)
+
+
+def server_running():
+    r = subprocess.run([HERDR, "status", "server"], capture_output=True, text=True)
+    return "not running" not in (r.stdout + r.stderr)
+
+
+def newest_mtime(root, depth=2, cap=4000):
+    best, seen = 0.0, 0
+    stack = [(root, 0)]
+    while stack and seen < cap:
+        path, dep = stack.pop()
+        try:
+            entries = list(os.scandir(path))
+        except OSError:
+            continue
+        for e in entries:
+            seen += 1
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name in SKIP_DIRS or e.name.startswith("."):
+                        continue
+                    if dep < depth:
+                        stack.append((e.path, dep + 1))
+                elif not e.name.startswith("."):
+                    m = e.stat(follow_symlinks=False).st_mtime
+                    if m > best:
+                        best = m
+            except OSError:
+                pass
+    return best
+
+
+def git_time(cwd):
+    try:
+        out = subprocess.run(["git", "-C", cwd, "log", "-1", "--format=%ct"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return float(out) if out else 0.0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0.0
+
+
+HOME = os.path.expanduser("~")
+CONTAINERS = {HOME} | {os.path.join(HOME, d) for d in
+                       ("Desktop", "Documents", "Downloads", "Projects", "src", "code", "repos")}
+
+_cache = {}
+
+
+def activity(cwds):
+    best = 0.0
+    for cwd in cwds:
+        if cwd in _cache:
+            best = max(best, _cache[cwd])
+            continue
+        a = 0.0
+        if os.path.isdir(cwd):
+            depth = 0 if cwd in CONTAINERS else 2
+            a = max(newest_mtime(cwd, depth), git_time(cwd))
+        _cache[cwd] = a
+        best = max(best, a)
+    return best
+
+
+def tab_cwds(tab):
+    return sorted({p.get("cwd") for p in tab.get("panes", {}).values() if p.get("cwd")})
+
+
+def load_session():
+    with open(SESSION) as f:
+        return json.load(f)
+
+
+def age_label(seconds):
+    if seconds >= 10**8:
+        return "no signal"
+    h = seconds / 3600
+    return f"{h/24:.1f}d" if h >= 48 else f"{h:.0f}h"
+
+
+def classify(session, days, keep):
+    """Return (kept_spaces, dropped_spaces, per-space kept tabs)."""
+    now = time.time()
+    cutoff = days * 86400
+    kept, dropped = [], []
+    for wi, w in enumerate(session["workspaces"]):
+        wid = w["id"]
+        label = w.get("custom_name") or w["identity_cwd"]
+        tabs = w["tabs"]
+        tab_ages = [now - (activity(tab_cwds(t)) or 10**9) for t in tabs]
+        space_age = min(tab_ages) if tab_ages else 10**9
+        keep_tabs = [ti for ti in range(len(tabs)) if wid in keep or tab_ages[ti] <= cutoff]
+        if wid in keep or keep_tabs:
+            kept.append((wi, w, keep_tabs, space_age, tab_ages))
+        else:
+            dropped.append((wi, w, space_age))
+    if not kept and dropped:
+        wi, w, space_age = min(dropped, key=lambda d: d[2])
+        kept.append((wi, w, [0], space_age, [space_age]))
+        dropped = [d for d in dropped if d[1] is not w]
+    return kept, dropped
+
+
+def show(days):
+    keep = set(state().get("keep", []))
+    kept, dropped = classify(load_session(), days, keep)
+    print(f"window {days:g}d\n")
+    for wi, w, keep_tabs, space_age, tab_ages in kept:
+        label = w.get("custom_name") or w["identity_cwd"]
+        print(f"{w['id']:<6} {label:<30} {age_label(space_age):>9}  keep")
+        for ti, t in enumerate(w["tabs"]):
+            mark = "+" if ti in keep_tabs else "-"
+            name = t.get("custom_name") or ",".join(os.path.basename(c) for c in tab_cwds(t)[:2]) or "shell"
+            print(f"        {mark} {name:<40} {age_label(tab_ages[ti]):>8}")
+    for wi, w, space_age in dropped:
+        label = w.get("custom_name") or w["identity_cwd"]
+        print(f"{w['id']:<6} {label:<30} {age_label(space_age):>9}  DROP")
+
+
+def trim(days, dry_run):
+    session = load_session()
+    keep = set(state().get("keep", []))
+    kept, dropped = classify(session, days, keep)
+    if not dropped and all(len(w["tabs"]) == len(kt) for _, w, kt, _, _ in kept):
+        print(f"nothing stale (> {days:g}d).")
+        return 0
+    print("dropping:")
+    for _, w, age in dropped:
+        print(f"  space {w['id']} {w.get('custom_name') or w['identity_cwd']} ({age_label(age)})")
+    for _, w, keep_tabs, _, tab_ages in kept:
+        for ti, t in enumerate(w["tabs"]):
+            if ti not in keep_tabs:
+                print(f"  tab   {w['id']}:{ti} {t.get('custom_name') or tab_cwds(t)} ({age_label(tab_ages[ti])})")
+    if dry_run:
+        return 0
+
+    new_ws = []
+    for wi, w, keep_tabs, _, _ in kept:
+        w = dict(w)
+        w["tabs"] = [t for ti, t in enumerate(w["tabs"]) if ti in keep_tabs]
+        if w.get("active_tab") not in keep_tabs:
+            w["active_tab"] = 0
+        else:
+            w["active_tab"] = keep_tabs.index(w["active_tab"])
+        new_ws.append(w)
+    session["workspaces"] = new_ws
+    n = len(new_ws)
+    session["active"] = min(session.get("active", 0), n - 1)
+    session["selected"] = min(session.get("selected", 0), n - 1)
+    session["collapsed_space_keys"] = [
+        k for k in session.get("collapsed_space_keys", []) if any(k.endswith(w["id"]) for w in new_ws)]
+
+    backup = f"{SESSION}.bak-{int(time.time())}"
+    with open(SESSION) as src, open(backup, "w") as dst:
+        dst.write(src.read())
+    tmp = SESSION + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(session, f, indent=1)
+    os.replace(tmp, SESSION)
+    print(f"\nwrote {SESSION} (backup {backup})")
+    return 0
+
+
+def prune_live(days, assume_yes):
+    """Close stale spaces on a running server (manual cleanup)."""
+    keep = set(state().get("keep", []))
+    now = time.time()
+    data = json.loads(subprocess.run([HERDR, "workspace", "list"], capture_output=True,
+                                     text=True, check=True).stdout)
+    stale = []
+    for w in data["result"]["workspaces"]:
+        wid = w["workspace_id"]
+        if wid in keep:
+            continue
+        panes = json.loads(subprocess.run([HERDR, "pane", "list", "--workspace", wid],
+                                          capture_output=True, text=True, check=True).stdout)
+        cwds = {p.get("cwd") for p in panes["result"]["panes"] if p.get("cwd")}
+        a = activity(cwds)
+        if not a or now - a > days * 86400:
+            stale.append((wid, w.get("label") or wid, now - a if a else 10**9))
+    if not stale:
+        print(f"nothing stale (> {days:g}d).")
+        return 0
+    for wid, label, age in stale:
+        print(f"  {wid:<6} {label:<24} idle {age_label(age)}")
+    if sys.stdin.isatty() and not assume_yes:
+        if input(f"close {len(stale)} space(s)? [y/N] ").strip().lower() != "y":
+            return 1
+    for wid, label, _ in stale:
+        r = subprocess.run([HERDR, "workspace", "close", wid], capture_output=True, text=True)
+        print(("closed " if r.returncode == 0 else "FAILED ") + f"{wid} {label}")
+    return 0
+
+
+def cmd_pin(target, on):
+    st = state()
+    keep = set(st.get("keep", []))
+    ids = {w["id"] for w in load_session()["workspaces"]}
+    if target not in ids:
+        by_label = {w.get("custom_name") or w["identity_cwd"]: w["id"]
+                    for w in load_session()["workspaces"]}
+        target = by_label.get(target, target)
+    keep.add(target) if on else keep.discard(target)
+    st["keep"] = sorted(keep)
+    save_state(st)
+    print(("pinned " if on else "unpinned ") + target)
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["real"]:
+        print(HERDR)
+        return 0
+    if args[:1] == ["--server-down"]:
+        return 0 if not server_running() else 1
+    cmd = args[0] if args and not args[0].startswith("-") else "list"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if args and not args[0].startswith("-"):
+        args = args[1:]
+    days = float(state().get("days", DEFAULT_DAYS))
+    if "--days" in args:
+        i = args.index("--days")
+        days = float(args[i + 1])
+        del args[i:i + 2]
+
+    if cmd == "list":
+        show(days)
+    elif cmd == "open":
+        if server_running():
+            os.execv(HERDR, [HERDR])
+        trim(days, dry_run=False)
+        sys.stdout.flush()
+        os.execv(HERDR, [HERDR])
+    elif cmd == "trim":
+        return trim(days, "--dry-run" in args)
+    elif cmd == "prune":
+        return prune_live(days, "--yes" in args)
+    elif cmd == "days":
+        if not args:
+            print(days)
+            return 0
+        st = state(); st["days"] = float(args[0]); save_state(st)
+        print(f"window set to {float(args[0]):g}d")
+    elif cmd in ("pin", "unpin"):
+        if not args:
+            sys.exit(f"usage: herdr-tidy {cmd} <space-id-or-label>")
+        cmd_pin(args[0], cmd == "pin")
+    else:
+        sys.exit(f"unknown command: {cmd}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
